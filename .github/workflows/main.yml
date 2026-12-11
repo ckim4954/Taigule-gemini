@@ -1,4 +1,4 @@
-name: Build Android APK
+name: Auto Find & Build Android APK
 
 on:
   workflow_dispatch:
@@ -13,89 +13,201 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 75
+
     env:
-      ANDROID_HOME: /usr/local/lib/android/sdk
-      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
-      GRADLE_OPTS: -Dorg.gradle.daemon=false -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8"
+      JAVA_VERSION: "17"
+      ANDROID_API: "36"
+      ANDROID_BUILD_TOOLS: "36.0.0"
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
 
-      - name: Show repository files
-        run: |
-          echo "Repository root: $GITHUB_WORKSPACE"
-          ls -la
-          echo "Gradle wrapper candidates:"
-          find . -type f -name gradlew -not -path "*/.gradle/*" -print
-
-      # Deliberately do NOT enable setup-java's Gradle cache:
-      # the previous run failed because no Gradle files were found at checkout time.
-      - name: Set up Java 17
-        uses: actions/setup-java@v5
+      - name: Set up Java
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
-      - name: Locate Android project
+      # Tìm project ở mọi cấp thư mục. Nếu repo chỉ chứa ZIP source,
+      # tự giải nén ZIP rồi tìm project bên trong.
+      - name: Find Android project automatically
+        id: project
         shell: bash
         run: |
           set -euo pipefail
-          WRAPPER="$(find "$GITHUB_WORKSPACE" -type f -name gradlew -not -path "*/.gradle/*" -print -quit)"
-          if [ -z "$WRAPPER" ]; then
-            echo "::error::Không tìm thấy gradlew. Source Android chưa được commit/push vào GitHub repository (hoặc đang nằm trong ZIP chưa giải nén). Hãy đưa toàn bộ source project vào repository, gồm gradlew, gradle/wrapper, settings.gradle.kts, build.gradle.kts và app/."
+
+          find_project() {
+            find "$1" \
+              \( -name .git -o -name .gradle -o -name build -o -name node_modules \) -prune -o \
+              -type f \( -name settings.gradle -o -name settings.gradle.kts \) -print0 |
+            while IFS= read -r -d '' settings; do
+              dir="$(dirname "$settings")"
+              if [ -f "$dir/app/build.gradle" ] || [ -f "$dir/app/build.gradle.kts" ]; then
+                printf '%s\n' "$dir"
+                return 0
+              fi
+            done
+          }
+
+          PROJECT_DIR="$(find_project "$GITHUB_WORKSPACE" | head -n 1 || true)"
+
+          if [ -z "$PROJECT_DIR" ]; then
+            echo "Không thấy project trực tiếp. Đang tìm và giải nén ZIP source..."
+            mkdir -p "$RUNNER_TEMP/android-source"
+            while IFS= read -r -d '' archive; do
+              echo "Extract: $archive"
+              dest="$RUNNER_TEMP/android-source/$(basename "$archive" .zip)"
+              mkdir -p "$dest"
+              unzip -oq "$archive" -d "$dest" || true
+            done < <(find "$GITHUB_WORKSPACE" -type f -iname '*.zip' -print0)
+
+            PROJECT_DIR="$(find_project "$RUNNER_TEMP/android-source" | head -n 1 || true)"
+          fi
+
+          if [ -z "$PROJECT_DIR" ]; then
+            echo "::error::Không tìm thấy Android project. Cần có settings.gradle(.kts) và app/build.gradle(.kts), trực tiếp hoặc bên trong ZIP."
+            echo "Các file Gradle tìm thấy:"
+            find "$GITHUB_WORKSPACE" "$RUNNER_TEMP/android-source" -type f \
+              \( -name settings.gradle -o -name settings.gradle.kts -o -name build.gradle -o -name build.gradle.kts \) \
+              -print 2>/dev/null | head -100 || true
             exit 1
           fi
-          PROJECT_DIR="$(dirname "$WRAPPER")"
+
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Found Android project at: $PROJECT_DIR"
-          test -f "$PROJECT_DIR/settings.gradle.kts" -o -f "$PROJECT_DIR/settings.gradle"
-          test -f "$PROJECT_DIR/app/build.gradle.kts" -o -f "$PROJECT_DIR/app/build.gradle"
-          chmod +x "$WRAPPER"
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+          echo "Đã tìm thấy project: $PROJECT_DIR"
+          ls -la "$PROJECT_DIR"
 
-      - name: Install required Android SDK
+      # Dùng Gradle Wrapper nếu có. Nếu thiếu script nhưng còn wrapper JAR,
+      # tự tạo script. Nếu thiếu wrapper hoàn toàn, tải Gradle theo properties.
+      - name: Prepare Gradle automatically
         shell: bash
         run: |
           set -euo pipefail
-          SDKMANAGER="$(find "$ANDROID_HOME" -type f -name sdkmanager -print -quit)"
-          if [ -z "$SDKMANAGER" ]; then
-            echo "::error::Không tìm thấy sdkmanager trong Android SDK có sẵn trên runner."
-            exit 1
-          fi
-          yes | "$SDKMANAGER" --licenses >/dev/null || true
-          "$SDKMANAGER" --install "platform-tools" "platforms;android-36.1" "build-tools;36.0.0"
+          cd "$PROJECT_DIR"
 
-      - name: Create debug keystore if project requires it
+          WRAPPER_DIR="$PROJECT_DIR/gradle/wrapper"
+          WRAPPER_JAR="$WRAPPER_DIR/gradle-wrapper.jar"
+          WRAPPER_PROPS="$WRAPPER_DIR/gradle-wrapper.properties"
+
+          if [ -f "$WRAPPER_JAR" ] && [ -f "$WRAPPER_PROPS" ]; then
+            if [ ! -f "$PROJECT_DIR/gradlew" ]; then
+              cat > "$PROJECT_DIR/gradlew" <<'SCRIPT'
+          #!/usr/bin/env bash
+          set -e
+          APP_HOME="$(cd "$(dirname "$0")" && pwd)"
+          exec java -classpath "$APP_HOME/gradle/wrapper/gradle-wrapper.jar" org.gradle.wrapper.GradleWrapperMain "$@"
+          SCRIPT
+            fi
+            chmod +x "$PROJECT_DIR/gradlew"
+            echo "Sử dụng Gradle Wrapper trong source."
+          else
+            echo "Wrapper thiếu hoặc không đầy đủ; tự tải Gradle."
+            GRADLE_URL="https://services.gradle.org/distributions/gradle-9.3.1-bin.zip"
+            if [ -f "$WRAPPER_PROPS" ]; then
+              FOUND_URL="$(sed -n 's/^distributionUrl=//p' "$WRAPPER_PROPS" | head -n 1 | sed 's/\\:/\:/g')"
+              if [ -n "$FOUND_URL" ]; then GRADLE_URL="$FOUND_URL"; fi
+            fi
+
+            mkdir -p "$RUNNER_TEMP/gradle-dist"
+            curl -fL --retry 3 "$GRADLE_URL" -o "$RUNNER_TEMP/gradle.zip"
+            unzip -q "$RUNNER_TEMP/gradle.zip" -d "$RUNNER_TEMP/gradle-dist"
+            GRADLE_BIN="$(find "$RUNNER_TEMP/gradle-dist" -type f -path '*/bin/gradle' -print -quit)"
+            if [ -z "$GRADLE_BIN" ]; then
+              echo "::error::Không tìm thấy Gradle executable sau khi giải nén."
+              exit 1
+            fi
+            echo "GRADLE_BIN=$GRADLE_BIN" >> "$GITHUB_ENV"
+          fi
+
+      # Tự tìm SDK manager có sẵn trên runner; nếu không có thì tải command-line tools.
+      - name: Set up Android SDK automatically
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMANAGER="$(find "$SDK_ROOT" -type f -name sdkmanager -print -quit 2>/dev/null || true)"
+
+          if [ -z "$SDKMANAGER" ]; then
+            echo "Không thấy sdkmanager có sẵn; đang cài Android command-line tools..."
+            SDK_ROOT="$RUNNER_TEMP/android-sdk"
+            mkdir -p "$SDK_ROOT/cmdline-tools"
+            curl -fL --retry 3 \
+              "https://dl.google.com/android/repository/commandlinetools-linux-13114758_latest.zip" \
+              -o "$RUNNER_TEMP/android-tools.zip"
+            mkdir -p "$RUNNER_TEMP/android-tools-unzip"
+            unzip -q "$RUNNER_TEMP/android-tools.zip" -d "$RUNNER_TEMP/android-tools-unzip"
+            mkdir -p "$SDK_ROOT/cmdline-tools/latest"
+            cp -a "$RUNNER_TEMP/android-tools-unzip/cmdline-tools/." "$SDK_ROOT/cmdline-tools/latest/"
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          fi
+
+          if [ ! -x "$SDKMANAGER" ]; then
+            chmod +x "$SDKMANAGER"
+          fi
+
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install \
+            "platform-tools" \
+            "platforms;android-${ANDROID_API}" \
+            "build-tools;${ANDROID_BUILD_TOOLS}"
+
+          echo "Android SDK đã sẵn sàng tại $SDK_ROOT"
+
+      - name: Create debug signing key if needed
         shell: bash
         run: |
           set -euo pipefail
           if [ ! -f "$PROJECT_DIR/debug.keystore" ]; then
-            keytool -genkeypair -v               -keystore "$PROJECT_DIR/debug.keystore"               -storepass android               -alias androiddebugkey               -keypass android               -keyalg RSA               -keysize 2048               -validity 10000               -dname "CN=Android Debug,O=Android,C=US"
+            keytool -genkeypair -v \
+              -keystore "$PROJECT_DIR/debug.keystore" \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
           fi
 
-      - name: Build debug APK
+      - name: Build APK
         shell: bash
         run: |
-          set -o pipefail
+          set -euo pipefail
           cd "$PROJECT_DIR"
-          ./gradlew --no-daemon --stacktrace clean assembleDebug 2>&1 | tee "$RUNNER_TEMP/gradle-build.log"
+          if [ -x ./gradlew ]; then
+            ./gradlew --no-daemon --stacktrace clean assembleDebug
+          else
+            "$GRADLE_BIN" --no-daemon --stacktrace clean assembleDebug
+          fi
 
       - name: Upload APK
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: billiards3d-debug-apk
+          name: android-debug-apk
           path: |
-            **/build/outputs/apk/debug/*.apk
+            ${{ env.PROJECT_DIR }}/**/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 14
 
-      - name: Upload build log
+      - name: Upload diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: android-build-log
-          path: ${{ runner.temp }}/gradle-build.log
+          name: android-build-diagnostics
+          path: |
+            ${{ runner.temp }}/gradle*
+            ${{ runner.temp }}/android-tools.zip
           if-no-files-found: ignore
           retention-days: 7

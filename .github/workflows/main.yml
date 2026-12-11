@@ -10,117 +10,92 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: android-apk-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-
+    timeout-minutes: 60
     env:
       ANDROID_HOME: /usr/local/lib/android/sdk
       ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
       GRADLE_OPTS: -Dorg.gradle.daemon=false -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8"
 
     steps:
-      - name: Checkout source
+      - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Show repository files
+        run: |
+          echo "Repository root: $GITHUB_WORKSPACE"
+          ls -la
+          echo "Gradle wrapper candidates:"
+          find . -type f -name gradlew -not -path "*/.gradle/*" -print
+
+      # Deliberately do NOT enable setup-java's Gradle cache:
+      # the previous run failed because no Gradle files were found at checkout time.
       - name: Set up Java 17
         uses: actions/setup-java@v5
         with:
           distribution: temurin
-          java-version: '17'
-          cache: gradle
+          java-version: "17"
 
-      # Do not use android-actions/setup-android here:
-      # the uploaded log shows that action failing while requesting the obsolete "tools" package.
-      - name: Locate preinstalled Android SDK tools
+      - name: Locate Android project
         shell: bash
         run: |
           set -euo pipefail
-          SDK="${ANDROID_HOME}"
-          if [ ! -d "$SDK" ]; then
-            echo "::error::Android SDK directory not found: $SDK"
+          WRAPPER="$(find "$GITHUB_WORKSPACE" -type f -name gradlew -not -path "*/.gradle/*" -print -quit)"
+          if [ -z "$WRAPPER" ]; then
+            echo "::error::Không tìm thấy gradlew. Source Android chưa được commit/push vào GitHub repository (hoặc đang nằm trong ZIP chưa giải nén). Hãy đưa toàn bộ source project vào repository, gồm gradlew, gradle/wrapper, settings.gradle.kts, build.gradle.kts và app/."
             exit 1
           fi
+          PROJECT_DIR="$(dirname "$WRAPPER")"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Found Android project at: $PROJECT_DIR"
+          test -f "$PROJECT_DIR/settings.gradle.kts" -o -f "$PROJECT_DIR/settings.gradle"
+          test -f "$PROJECT_DIR/app/build.gradle.kts" -o -f "$PROJECT_DIR/app/build.gradle"
+          chmod +x "$WRAPPER"
 
-          SDKMANAGER="$(find "$SDK/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1)"
+      - name: Install required Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDKMANAGER="$(find "$ANDROID_HOME" -type f -name sdkmanager -print -quit)"
           if [ -z "$SDKMANAGER" ]; then
-            SDKMANAGER="$(find "$SDK/tools" -type f -name sdkmanager 2>/dev/null | head -n 1)"
-          fi
-          if [ -z "$SDKMANAGER" ]; then
-            echo "::error::sdkmanager was not found in $SDK"
-            find "$SDK" -maxdepth 3 -type d | head -n 80
+            echo "::error::Không tìm thấy sdkmanager trong Android SDK có sẵn trên runner."
             exit 1
           fi
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" --install "platform-tools" "platforms;android-36.1" "build-tools;36.0.0"
 
-          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
-          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
-          echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
-          echo "Found sdkmanager: $SDKMANAGER"
-
-      - name: Install required Android SDK packages
+      - name: Create debug keystore if project requires it
         shell: bash
         run: |
           set -euo pipefail
-          "$SDKMANAGER" --licenses </dev/null || true
-          "$SDKMANAGER" --install \
-            "platform-tools" \
-            "platforms;android-36" \
-            "build-tools;36.0.0"
-          "$SDKMANAGER" --list_installed
-
-      - name: Prepare debug signing key
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ ! -f debug.keystore ]; then
-            keytool -genkeypair -v \
-              -keystore debug.keystore \
-              -storepass android \
-              -alias androiddebugkey \
-              -keypass android \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -dname "CN=Android Debug,O=Android,C=US"
+          if [ ! -f "$PROJECT_DIR/debug.keystore" ]; then
+            keytool -genkeypair -v               -keystore "$PROJECT_DIR/debug.keystore"               -storepass android               -alias androiddebugkey               -keypass android               -keyalg RSA               -keysize 2048               -validity 10000               -dname "CN=Android Debug,O=Android,C=US"
           fi
-
-      - name: Verify project files
-        shell: bash
-        run: |
-          set -euo pipefail
-          test -f ./gradlew
-          test -f ./app/build.gradle.kts
-          chmod +x ./gradlew
-          java -version
-          "$SDKMANAGER" --version
 
       - name: Build debug APK
         shell: bash
         run: |
           set -o pipefail
-          ./gradlew --no-daemon --stacktrace --warning-mode all clean assembleDebug 2>&1 | tee build.log
+          cd "$PROJECT_DIR"
+          ./gradlew --no-daemon --stacktrace clean assembleDebug 2>&1 | tee "$RUNNER_TEMP/gradle-build.log"
 
       - name: Upload APK
         if: success()
         uses: actions/upload-artifact@v4
         with:
           name: billiards3d-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+          path: |
+            **/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 14
 
-      - name: Upload build diagnostics
+      - name: Upload build log
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: android-build-diagnostics
-          path: |
-            build.log
-            app/build/reports/
+          name: android-build-log
+          path: ${{ runner.temp }}/gradle-build.log
           if-no-files-found: ignore
           retention-days: 7
